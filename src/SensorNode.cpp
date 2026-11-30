@@ -11,14 +11,23 @@
 
 #define SD_CS_PIN 21
 
+// --- Operating Mode Configuration ---
+// 1 = Mode 2 (IMU + GPS + SD + E32 Radio TX)
+// 0 = Mode 3 (IMU + GPS + SD Local Logging Only, Radio Disabled)
+#define ENABLE_RADIO 1
+
+#if ENABLE_RADIO
+  #define RXD2 14
+  #define TXD2 13
+  #define RADIO_BAUD 9600
+#endif
+
 bool sdFound = false;
 String logFileName = "/temp_flight.csv"; // Temporary name to catch early data
 bool isFileRenamed = false;              // Tracks if GPS has locked and renamed the file
 
 // --- E32 Radio Configuration ---
-#define RXD2 14
-#define TXD2 13
-#define RADIO_BAUD 9600
+
 
 // --- Configuration ---
 #define LED_PIN 2 
@@ -97,9 +106,13 @@ void gpsReady() {
 
 void setup() {
     Serial.begin(115200);
-    Serial1.setTxBufferSize(512);
-    Serial1.begin(RADIO_BAUD, SERIAL_8N1, RXD2, TXD2);
-    pinMode(LED_PIN, OUTPUT);
+    #if ENABLE_RADIO
+        Serial1.setTxBufferSize(512);
+        Serial1.begin(RADIO_BAUD, SERIAL_8N1, RXD2, TXD2);
+        Serial.println("[MODE] Mode 2 Active: E32 Radio TX ENABLED");
+    #else
+        Serial.println("[MODE] Mode 3 Active: Standalone Logger (Radio DISABLED)");
+    #endif
 
     // Classic Watchdog Setup (for recovery)
     esp_task_wdt_init(5, true); 
@@ -221,31 +234,29 @@ void loop() {
         lastSendTime = millis();
 
         if (imuFound) {
-            // Replicates Send_CAN_IMU with 500us gaps
-            Serial1.printf("IMU_X,%.2f,%.2f\n", filter.getRoll(), linearAccelX);
+            #if ENABLE_RADIO
+                Serial1.printf("IMU_X,%.2f,%.2f\n", filter.getRoll(), linearAccelX);
+                delayMicroseconds(500);
+                Serial1.printf("IMU_Y,%.2f,%.2f\n", filter.getPitch(), linearAccelY);
+                delayMicroseconds(500);
+                Serial1.printf("IMU_Z,%.2f,%.2f\n", filter.getYaw(), linearAccelZ);
+                delayMicroseconds(500);
+            #endif
             Serial.printf("IMU_X,%.2f,%.2f\n", filter.getRoll(), linearAccelX);
-            delayMicroseconds(500);
-
-            Serial1.printf("IMU_Y,%.2f,%.2f\n", filter.getPitch(), linearAccelY);
             Serial.printf("IMU_Y,%.2f,%.2f\n", filter.getPitch(), linearAccelY);
-            delayMicroseconds(500);
-
-            Serial1.printf("IMU_Z,%.2f,%.2f\n", filter.getYaw(), linearAccelZ);
             Serial.printf("IMU_Z,%.2f,%.2f\n", filter.getYaw(), linearAccelZ);
-            delayMicroseconds(500);
         }
 
         if (gpsFound) {
-            // Replicates Send_CAN_GPS with 500us gaps
-            Serial1.printf("GPS_POS,%.6f,%.6f\n", gps.location.lat(), gps.location.lng());
+            #if ENABLE_RADIO
+                Serial1.printf("GPS_POS,%.6f,%.6f\n", gps.location.lat(), gps.location.lng());
+                delayMicroseconds(500);
+                Serial1.printf("GPS_MOT,%.2f,%.2f\n", gps.speed.knots(), gps.course.deg());
+                delayMicroseconds(500);
+                Serial1.printf("GPS_INFO,%d,%d\n", gps.satellites.value(), gps.time.value());
+            #endif
             Serial.printf("GPS_POS,%.6f,%.6f\n", gps.location.lat(), gps.location.lng());
-            delayMicroseconds(500);
-
-            Serial1.printf("GPS_MOT,%.2f,%.2f\n", gps.speed.knots(), gps.course.deg());
             Serial.printf("GPS_MOT,%.2f,%.2f\n", gps.speed.knots(), gps.course.deg());
-            delayMicroseconds(500);
-
-            Serial1.printf("GPS_INFO,%d,%d\n", gps.satellites.value(), gps.time.value());
             Serial.printf("GPS_INFO,%d,%d\n", gps.satellites.value(), gps.time.value());
         }
 

@@ -65,12 +65,6 @@ void attemptModuleRecovery() {
         }
     }
 
-    if (!gpsFound) {
-        if (SerialGPS.available() > 0) {
-            gpsFound = true;
-            Serial.println("[RECOVERY] GPS Success!");
-        }
-    }
 
     if (!sdFound) {
         if (SD.begin(SD_CS_PIN)) {
@@ -78,6 +72,27 @@ void attemptModuleRecovery() {
             Serial.println("[RECOVERY] SD Card Success!");
         }
     }
+}
+
+void gpsReady() {
+  unsigned long lastStatusPrint = 0;
+
+  while (!gps.location.isValid()) {
+    esp_task_wdt_reset();
+
+    while (SerialGPS.available() > 0) {
+      gps.encode(SerialGPS.read());
+    }
+
+    if (millis() - lastStatusPrint >= 1000) {
+      lastStatusPrint = millis();
+      Serial.printf("Waiting for location | Sats: %d\n", gps.satellites.value());
+      ledState = !ledState;
+      digitalWrite(LED_PIN, ledState);
+    }
+  }
+  gpsFound = true;
+  Serial.printf("GPS Locked! Lat: %.6f, Lng: %.6f\n", gps.location.lat(), gps.location.lng());
 }
 
 void setup() {
@@ -141,6 +156,10 @@ void setup() {
         digitalWrite(LED_PIN, HIGH); delay(100);
         digitalWrite(LED_PIN, LOW);  delay(100);
     }
+    //start only with gps code here using gps.location.isValid()
+    gpsReady();
+
+
 }
 
 void loop() {
@@ -153,6 +172,7 @@ void loop() {
         digitalWrite(LED_PIN, ledState);
     }
 
+    
     // Recovery if needed
     attemptModuleRecovery();
 
@@ -173,11 +193,26 @@ void loop() {
         }
     }
 
-    // Process GPS: Read everything currently in the buffer (No maxChars limit)
+    // Process GPS: Read everything currently in the buffer
     while (SerialGPS.available() > 0) {
-        if (gps.encode(SerialGPS.read())) {
-            gpsFound = true;
+        gps.encode(SerialGPS.read());
+    }
+
+    // Live GPS health check: true only when we have a valid fix updated within the last 3 seconds
+    bool currentlyValid = gps.time.isValid() && (gps.time.age() < 3000);
+    if (gpsFound && !currentlyValid) {
+        gpsFound = false;
+        Serial.println("[WARNING] GPS fix lost or stale!");
+        while (true)
+        {
+            /* code */
         }
+        
+        
+    } else if (!gpsFound && currentlyValid) {
+        gpsFound = true;
+        gpsReady();
+        Serial.println("[RECOVERY] GPS fix active!");
     }
 
     // Send Data

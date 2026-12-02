@@ -37,7 +37,7 @@ Adafruit_Sensor_Calibration_EEPROM cal;
 // --- State Variables ---
 bool imuFound = false;
 bool gpsFound = false;
-unsigned long lastHeartbeat = 0;
+unsigned long lastLedUpdate = 0;
 bool ledState = LOW;
 unsigned long lastSendTime = 0;
 const unsigned long sendInterval = 1000;
@@ -45,6 +45,102 @@ unsigned long lastRecoveryAttempt = 0;
 
 float linearAccelX, linearAccelY, linearAccelZ;
 
+enum SystemStatus {
+    BOOT,
+    GPS_RECOVERY,
+    IMU_RECOVERY,
+    SD_RECOVERY,
+    NORMAL
+};
+
+SystemStatus currentStatus = BOOT;
+SystemStatus previousStatus = BOOT;
+bool blinkingPhase = true;
+int ledTransitionCount = 0;  //number of times the LED has switched state in this blinking cycle
+
+void resetLedVariables()
+{
+    blinkingPhase = true;
+    ledTransitionCount = 0;
+    lastLedUpdate = millis();
+    digitalWrite(LED_PIN, HIGH);
+}
+
+int blinkNumberComputer() // it returns the number of blinks (how many times i need to change the state of the LED)
+{
+    switch (currentStatus)
+    {
+    case BOOT:
+        return 20;
+    case GPS_RECOVERY:
+        return 8;
+    case IMU_RECOVERY:
+        return 6;
+    case SD_RECOVERY:
+        return 4;
+    default:
+        return 2;
+    }
+}
+
+void ledStatus()
+{
+
+    int blinksNumber = blinkNumberComputer();
+
+    if (previousStatus != currentStatus)
+    {
+        resetLedVariables();
+        previousStatus = currentStatus;
+    }
+
+    // for BOOT continuous fast blinking (every 100ms)
+    if (currentStatus == BOOT)
+    {
+        if (millis() - lastLedUpdate >= 100)
+        {
+            lastLedUpdate = millis();
+            digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+        }
+        return;
+    }
+
+    // for NORMAL 1 blink per second
+    if (currentStatus == NORMAL)
+    {
+        if (millis() - lastLedUpdate >= 500)
+        {
+            lastLedUpdate = millis();
+            digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+        }
+        return;
+    }
+
+    if (!blinkingPhase && millis() - lastLedUpdate >= 500) // waits 0.5 sec between one blinking cycle and another
+    {
+        blinkingPhase = true;
+        lastLedUpdate = millis();
+        ledTransitionCount = 0;
+        digitalWrite(LED_PIN, HIGH);
+        return;
+    }
+
+    if (blinkingPhase && millis() - lastLedUpdate >= 100) // the actual blinking
+    {
+        lastLedUpdate = millis();
+        ledTransitionCount++;
+
+        if (ledTransitionCount >= blinksNumber)
+        {
+            blinkingPhase = false;
+            ledTransitionCount = 0;
+            digitalWrite(LED_PIN, LOW);
+            return;
+        }
+
+        digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+    }
+}
 
 // --- Recovery Logic ---
 void attemptModuleRecovery() {
@@ -52,6 +148,8 @@ void attemptModuleRecovery() {
     lastRecoveryAttempt = millis();
 
     if (!imuFound) {
+        currentStatus = IMU_RECOVERY;
+        ledStatus();
         Serial.println("[RECOVERY] Trying IMU...");
         Wire.end(); 
         Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
@@ -61,23 +159,31 @@ void attemptModuleRecovery() {
             lsm.setupMag(lsm.LSM9DS1_MAGGAIN_4GAUSS);
             lsm.setupGyro(lsm.LSM9DS1_GYROSCALE_245DPS);
             imuFound = true;
+            currentStatus = NORMAL;
+            ledStatus();
             Serial.println("[RECOVERY] IMU Success!");
         }
     }
 
 
     if (!sdFound) {
+        currentStatus = SD_RECOVERY;
         if (SD.begin(SD_CS_PIN)) {
             sdFound = true;
+            currentStatus = NORMAL;
+            ledStatus();
             Serial.println("[RECOVERY] SD Card Success!");
         }
     }
 }
 
 void gpsReady() {
+    currentStatus = GPS_RECOVERY;
+    ledStatus();
   unsigned long lastStatusPrint = 0;
 
   while (!gps.location.isValid()) {
+    ledStatus();
     esp_task_wdt_reset();
 
     while (SerialGPS.available() > 0) {
@@ -87,15 +193,16 @@ void gpsReady() {
     if (millis() - lastStatusPrint >= 1000) {
       lastStatusPrint = millis();
       Serial.printf("Waiting for location | Sats: %d\n", gps.satellites.value());
-      ledState = !ledState;
-      digitalWrite(LED_PIN, ledState);
     }
   }
   gpsFound = true;
   Serial.printf("GPS Locked! Lat: %.6f, Lng: %.6f\n", gps.location.lat(), gps.location.lng());
+  currentStatus = NORMAL;
+  ledStatus();
 }
 
 void setup() {
+    ledStatus();
     Serial.begin(115200);
     Serial1.setTxBufferSize(512);
     Serial1.begin(RADIO_BAUD, SERIAL_8N1, RXD2, TXD2);
@@ -151,11 +258,6 @@ void setup() {
         Serial.println("FAIL - Running without local logging"); 
     }
     
-    // Boot Indicator
-    for(int i=0; i<3; i++) {
-        digitalWrite(LED_PIN, HIGH); delay(100);
-        digitalWrite(LED_PIN, LOW);  delay(100);
-    }
     //start only with gps code here using gps.location.isValid()
     gpsReady();
 
@@ -164,14 +266,8 @@ void setup() {
 
 void loop() {
     esp_task_wdt_reset(); // Watchdog setup
-
-    // Heartbeat
-    if (millis() - lastHeartbeat >= 500) {
-        lastHeartbeat = millis();
-        ledState = !ledState;
-        digitalWrite(LED_PIN, ledState);
-    }
-
+    
+    ledStatus();
     
     // Recovery if needed
     attemptModuleRecovery();

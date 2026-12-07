@@ -151,14 +151,19 @@ void ledStatus()
     }
 }
 
+void changeSystemStatus(SystemStatus s)
+{
+    currentStatus = s;
+    ledStatus();
+}
+
 // --- Recovery Logic ---
 void attemptModuleRecovery() {
     if (millis() - lastRecoveryAttempt < RECOVERY_INTERVAL) return;
     lastRecoveryAttempt = millis();
 
     if (!imuFound) {
-        currentStatus = IMU_RECOVERY;
-        ledStatus();
+        changeSystemStatus(IMU_RECOVERY);
         Serial.println("[RECOVERY] Trying IMU...");
         Wire.end(); 
         Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
@@ -168,46 +173,45 @@ void attemptModuleRecovery() {
             lsm.setupMag(lsm.LSM9DS1_MAGGAIN_4GAUSS);
             lsm.setupGyro(lsm.LSM9DS1_GYROSCALE_245DPS);
             imuFound = true;
-            currentStatus = NORMAL;
-            ledStatus();
+            changeSystemStatus(NORMAL);
             Serial.println("[RECOVERY] IMU Success!");
         }
     }
 
 
     if (!sdFound) {
-        currentStatus = SD_RECOVERY;
+        changeSystemStatus(SD_RECOVERY);
         if (SD.begin(SD_CS_PIN)) {
             sdFound = true;
-            currentStatus = NORMAL;
-            ledStatus();
+            changeSystemStatus(NORMAL);
             Serial.println("[RECOVERY] SD Card Success!");
         }
     }
 }
 
 void gpsReady() {
-    currentStatus = GPS_RECOVERY;
-    ledStatus();
-  unsigned long lastStatusPrint = 0;
+    changeSystemStatus(GPS_RECOVERY);
+    unsigned long lastStatusPrint = 0;
 
-  while (!gps.location.isValid()) {
-    ledStatus();
-    esp_task_wdt_reset();
+    while (!gps.location.isValid())
+    {
+        ledStatus();
+        esp_task_wdt_reset();
 
-    while (SerialGPS.available() > 0) {
-      gps.encode(SerialGPS.read());
-    }
+        while (SerialGPS.available() > 0)
+        {
+            gps.encode(SerialGPS.read());
+        }
 
-    if (millis() - lastStatusPrint >= 1000) {
-      lastStatusPrint = millis();
-      Serial.printf("Waiting for location | Sats: %d\n", gps.satellites.value());
-    }
+        if (millis() - lastStatusPrint >= 1000)
+        {
+            lastStatusPrint = millis();
+            Serial.printf("Waiting for location | Sats: %d\n", gps.satellites.value());
+        }
   }
   gpsFound = true;
   Serial.printf("GPS Locked! Lat: %.6f, Lng: %.6f\n", gps.location.lat(), gps.location.lng());
-  currentStatus = NORMAL;
-  ledStatus();
+  changeSystemStatus(NORMAL);
 }
 
 void setup() {

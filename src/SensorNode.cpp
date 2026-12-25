@@ -26,6 +26,19 @@ bool sdFound = false;
 String logFileName = "/temp_flight.csv"; // Temporary name to catch early data
 bool isFileRenamed = false;              // Tracks if GPS has locked and renamed the file
 
+File logFile;                                  // stays open while running
+
+//helper which opens the log file and writes the header
+bool openLogFile() {
+    if (logFile) logFile.close();
+    logFile = SD.open(logFileName, FILE_APPEND);
+    if (!logFile) return false;
+    if (logFile.size() == 0) {
+        logFile.println("TimeMs,Roll,Pitch,Yaw,AccX,AccY,AccZ,Lat,Lng,Knots,Course,Sats,GPSTime");
+    }
+    return true;
+}
+
 // --- E32 Radio Configuration ---
 
 
@@ -48,8 +61,13 @@ bool imuFound = false;
 bool gpsFound = false;
 unsigned long lastLedUpdate = 0;
 bool ledState = LOW;
-unsigned long lastSendTime = 0;
-const unsigned long sendInterval = 1000;
+//split timers
+const unsigned long logInterval   = 100;    // SD: 10 Hz
+const unsigned long radioInterval = 1000;   // radio: 1 Hz
+const unsigned long flushInterval = 5000;   // save to card every 5 s
+unsigned long lastLogTime   = 0;
+unsigned long lastRadioTime = 0;
+unsigned long lastFlushTime = 0;
 unsigned long lastRecoveryAttempt = 0;
 
 float linearAccelX, linearAccelY, linearAccelZ;
@@ -179,9 +197,10 @@ void attemptModuleRecovery() {
     }
 
 
-    if (!sdFound) {
+        if (!sdFound) {
         changeSystemStatus(SD_RECOVERY);
-        if (SD.begin(SD_CS_PIN)) {
+        SD.end();
+        if (SD.begin(SD_CS_PIN) && openLogFile()) {
             sdFound = true;
             changeSystemStatus(NORMAL);
             Serial.println("[RECOVERY] SD Card Success!");
@@ -211,6 +230,7 @@ void gpsReady() {
   }
   gpsFound = true;
   Serial.printf("GPS Locked! Lat: %.6f, Lng: %.6f\n", gps.location.lat(), gps.location.lng());
+  SerialGPS.print("$PMTK220,200*2C\r\n");    // lock found: now 5 Hz
   changeSystemStatus(NORMAL);
 }
 
@@ -256,23 +276,16 @@ void setup() {
     // 1. Output ONLY RMC (lat, lng, knots, course, date, time) and GGA (fix quality, satellites)
     SerialGPS.print("$PMTK314,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0*28\r\n");
     delay(100);
-    // 2. Set update rate to 5 Hz (200 ms) so position/speed stay fresh between 1 Hz sends
-    SerialGPS.print("$PMTK220,200*2C\r\n");
+    SerialGPS.print("$PMTK220,1000*1F\r\n");   // 1 Hz while searching for a lock
 
     // SD Card Setup
+    //setup now calls the helper, which leaves the file open.
     Serial.print("SD Card Init... ");
-    if (SD.begin(SD_CS_PIN)) {
+       if (SD.begin(SD_CS_PIN) && openLogFile()) {
         sdFound = true;
         Serial.println("OK");
-        
-        // Create CSV Header if the temporary file is new
-        File file = SD.open(logFileName, FILE_APPEND);
-        if (file && file.size() == 0) {
-            file.println("TimeMs,Roll,Pitch,Yaw,AccX,AccY,AccZ,Lat,Lng,Knots,Course,Sats,GPSTime");
-        }
-        if (file) file.close();
-    } else { 
-        Serial.println("FAIL - Running without local logging"); 
+    } else {
+        Serial.println("FAIL - Running without local logging");
     }
     
     //start only with gps code here using gps.location.isValid()
@@ -316,6 +329,7 @@ void loop() {
     if (gpsFound && !currentlyValid) {
         gpsFound = false;
         Serial.println("[WARNING] GPS fix lost or stale!");
+        if (logFile) logFile.flush(); //saves the buffered data to the card before reboothappens
         while (true)
         {
             /* code */
@@ -329,9 +343,9 @@ void loop() {
     }
 
     // Send Data
-    // Send Data (Restored to the original CAN-style batch timing)
-    if (millis() - lastSendTime >= sendInterval) { // sendInterval is 500
-        lastSendTime = millis();
+        // ---------- RADIO + USB serial: 1 Hz ----------
+    if (millis() - lastRadioTime >= radioInterval) {
+        lastRadioTime = millis();
 
         if (imuFound) {
             #if ENABLE_RADIO
@@ -353,53 +367,59 @@ void loop() {
                 delayMicroseconds(500);
                 Serial1.printf("GPS_MOT,%.2f,%.2f\n", gps.speed.knots(), gps.course.deg());
                 delayMicroseconds(500);
-                Serial1.printf("GPS_INFO,%d,%d\n", gps.satellites.value(), gps.time.value());
+                Serial1.printf("GPS_INFO,%lu,%lu\n", (unsigned long)gps.satellites.value(), (unsigned long)gps.time.value());
             #endif
             Serial.printf("GPS_POS,%.6f,%.6f\n", gps.location.lat(), gps.location.lng());
             Serial.printf("GPS_MOT,%.2f,%.2f\n", gps.speed.knots(), gps.course.deg());
-            Serial.printf("GPS_INFO,%d,%d\n", gps.satellites.value(), gps.time.value());
+            Serial.printf("GPS_INFO,%lu,%lu\n", (unsigned long)gps.satellites.value(), (unsigned long)gps.time.value());
+        }
+    }
+
+    // ---------- SD LOGGING: 10 Hz ----------
+    if (sdFound && millis() - lastLogTime >= logInterval) {
+        lastLogTime = millis();
+
+        // STEP A: rename once GPS time is valid, tried at most once per second
+        static unsigned long lastRenameTry = 0;
+        if (!isFileRenamed && millis() - lastRenameTry >= 1000 &&
+            gps.date.isValid() && gps.time.isValid() && gps.date.year() >= 2025) {
+            lastRenameTry = millis();
+            char newName[32];
+            snprintf(newName, sizeof(newName), "/%04d%02d%02d_%02d%02d.csv",
+                     gps.date.year(), gps.date.month(), gps.date.day(),
+                     gps.time.hour(), gps.time.minute());
+            logFile.flush();
+            logFile.close();
+            if (SD.rename(logFileName, newName)) {
+                logFileName = String(newName);
+                isFileRenamed = true;
+                Serial.println(">>> SD Log Renamed to: " + logFileName);
+            }
+            if (!openLogFile()) sdFound = false;
         }
 
-        // --- 2. SD Card CSV Logging (With on-the-fly Renaming) ---
-        if (sdFound) {
-            
-            // STEP A: Rename the file the moment GPS time becomes valid
-            if (!isFileRenamed && gps.date.isValid() && gps.time.isValid() && gps.date.year() > 2000) {
-                char newName[32];
-                // Formats name as: /YYYYMMDD_HHMM.csv
-                sprintf(newName, "/%04d%02d%02d_%02d%02d.csv", 
-                        gps.date.year(), gps.date.month(), gps.date.day(), 
-                        gps.time.hour(), gps.time.minute());
-                
-                // Physically rename the file on the SD Card
-                if (SD.rename(logFileName, newName)) {
-                    logFileName = String(newName); // Update the variable to the new path
-                    isFileRenamed = true;          // Stop checking
-                    Serial.println(">>> SD Log Renamed to: " + logFileName);
-                }
-            }
-
-            // STEP B: Write the data to whatever the current filename is
-            File file = SD.open(logFileName, FILE_APPEND);
-            if (file) {
-                file.printf("%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.6f,%.6f,%.2f,%.2f,%d,%d\n",
-                    millis(),
-                    imuFound ? filter.getRoll() : 0.0,
-                    imuFound ? filter.getPitch() : 0.0,
-                    imuFound ? filter.getYaw() : 0.0,
-                    imuFound ? linearAccelX : 0.0,
-                    imuFound ? linearAccelY : 0.0,
-                    imuFound ? linearAccelZ : 0.0,
-                    gpsFound ? gps.location.lat() : 0.0,
-                    gpsFound ? gps.location.lng() : 0.0,
-                    gpsFound ? gps.speed.knots() : 0.0,
-                    gpsFound ? gps.course.deg() : 0.0,
-                    gpsFound ? gps.satellites.value() : 0,
-                    gpsFound ? gps.time.value() : 0
-                );
-                file.close(); 
-            } else {
-                sdFound = false; // Mark for recovery if card is shaken loose
+        // STEP B: write one row, flush every 5 s
+        if (sdFound && logFile) {
+            size_t written = logFile.printf("%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.6f,%.6f,%.2f,%.2f,%lu,%lu\n",
+                millis(),
+                imuFound ? filter.getRoll() : 0.0,
+                imuFound ? filter.getPitch() : 0.0,
+                imuFound ? filter.getYaw() : 0.0,
+                imuFound ? linearAccelX : 0.0,
+                imuFound ? linearAccelY : 0.0,
+                imuFound ? linearAccelZ : 0.0,
+                gpsFound ? gps.location.lat() : 0.0,
+                gpsFound ? gps.location.lng() : 0.0,
+                gpsFound ? gps.speed.knots() : 0.0,
+                gpsFound ? gps.course.deg() : 0.0,
+                gpsFound ? (unsigned long)gps.satellites.value() : 0UL,
+                gpsFound ? (unsigned long)gps.time.value() : 0UL);
+            if (written == 0) {                 // write failed: card removed or broken
+                logFile.close();
+                sdFound = false;
+            } else if (millis() - lastFlushTime >= flushInterval) {
+                logFile.flush();
+                lastFlushTime = millis();
             }
         }
     }
